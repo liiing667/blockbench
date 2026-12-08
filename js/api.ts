@@ -271,10 +271,16 @@ export const Blockbench = {
 		let results: any[];
 		if (list) {
 			results = [];
-			for (let i = 0; i < list.length; i++) {
-				if (typeof list[i] === 'function') {
-					let result = list[i](data);
-					results.push(result);
+			// Extensions are independent from each other. If one listener throws,
+			// keep notifying the rest of the listeners.
+			for (let callback of list.slice()) {
+				if (typeof callback === 'function') {
+					try {
+						let result = callback(data);
+						results.push(result);
+					} catch (err) {
+						console.error(`Error in "${event_name}" event listener:`, err);
+					}
 				}
 			}
 		}
