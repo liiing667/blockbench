@@ -1,7 +1,11 @@
 import { clipboard } from "./native_apis";
+import { guid } from "./util/math_util";
 
 export const Clipbench = {
 	elements: [],
+	groups: undefined,
+	outliner_clipboard_token: null,
+	outliner_clipboard_schema: 'blockbench-outliner-v2',
 	types: {
 		text: 'text',
 		display_slot: 'display_slot',
@@ -80,7 +84,8 @@ export const Clipbench = {
 		}
 		if (Modes.edit && p == 'preview') {
 			let options = [];
-			if (Clipbench.elements.length || Clipbench.groups) {
+			let outliner_clipboard = await Clipbench.resolveOutlinerClipboard();
+			if (outliner_clipboard.valid && (Clipbench.elements.length || Clipbench.groups)) {
 				options.push(Clipbench.types.outliner);
 			}
 			if (Mesh.selected[0] && Mesh.selected[0].getSelectedVertices().length && Clipbench.vertices) {
@@ -118,11 +123,138 @@ export const Clipbench = {
 			return Clipbench.types.layer;
 		}
 		if (p == 'outliner' && Modes.edit) {
+			let outliner_clipboard = await Clipbench.resolveOutlinerClipboard();
+			if (!outliner_clipboard.valid && outliner_clipboard.foreignText) {
+				return Clipbench.types.text;
+			}
 			return Clipbench.types.outliner;
 		}
 		if (isApp && clipboard.readText()) {
 			return Clipbench.types.text;
 		}
+	},
+	parseOutlinerClipboard(raw) {
+		if (typeof raw !== 'string' || !raw.length) return null;
+
+		let decoded = raw
+			.replace(/&quot;/g, '"')
+			.replace(/&#39;/g, "'")
+			.replace(/&lt;/g, '<')
+			.replace(/&gt;/g, '>')
+			.replace(/&amp;/g, '&');
+		let candidates = [raw, decoded];
+		for (let text of [raw, decoded]) {
+			let first_brace = text.indexOf('{');
+			let last_brace = text.lastIndexOf('}');
+			if (first_brace !== -1 && last_brace > first_brace) {
+				candidates.push(text.slice(first_brace, last_brace + 1));
+			}
+		}
+
+		for (let candidate of candidates) {
+			try {
+				let data = JSON.parse(candidate);
+				if (!data || typeof data !== 'object' || !Array.isArray(data.content)) continue;
+				if (data.app === 'blockbench' && data.kind === 'outliner') {
+					return {
+						type: data.type === 'elements' ? 'elements' : 'groups',
+						content: data.content,
+						token: data.token || null
+					};
+				}
+				if (data.type === 'groups' || data.type === 'elements') {
+					return {
+						type: data.type,
+						content: data.content,
+						token: data.token || null
+					};
+				}
+			} catch (err) {}
+		}
+		return null;
+	},
+	applyOutlinerClipboardPayload(payload) {
+		if (!payload || !Array.isArray(payload.content)) return false;
+		if (payload.type === 'elements') {
+			Clipbench.groups = undefined;
+			Clipbench.elements = payload.content;
+		} else {
+			Clipbench.groups = payload.content;
+			Clipbench.elements = [];
+		}
+		Clipbench.outliner_clipboard_token = payload.token || null;
+		return true;
+	},
+	clearOutlinerClipboardCache() {
+		Clipbench.groups = undefined;
+		Clipbench.elements = [];
+		Clipbench.outliner_clipboard_token = null;
+	},
+	writeOutlinerClipboard(type, content) {
+		let token = guid();
+		Clipbench.outliner_clipboard_token = token;
+		let envelope = {
+			app: 'blockbench',
+			kind: 'outliner',
+			schema: Clipbench.outliner_clipboard_schema,
+			token,
+			type,
+			content
+		};
+		if (isApp) {
+			clipboard.writeHTML(JSON.stringify(envelope));
+		} else if (navigator.clipboard?.writeText) {
+			navigator.clipboard.writeText(JSON.stringify(envelope)).catch(() => {});
+		}
+	},
+	/**
+	 * Reconcile the in-memory outliner snapshot with the current system clipboard.
+	 * A foreign plain-text clipboard must invalidate a previous component copy.
+	 */
+	async resolveOutlinerClipboard() {
+		if (isApp) {
+			let raw_html = '';
+			try {
+				raw_html = clipboard.readHTML() || '';
+			} catch (err) {
+				console.warn('Could not read Blockbench component clipboard', err);
+			}
+			let payload = Clipbench.parseOutlinerClipboard(raw_html);
+			if (payload && Clipbench.applyOutlinerClipboardPayload(payload)) {
+				return {valid: true, payload};
+			}
+
+			let foreign_text = '';
+			try {
+				foreign_text = clipboard.readText() || '';
+			} catch (err) {}
+			if (foreign_text.length) {
+				Clipbench.clearOutlinerClipboardCache();
+				return {valid: false, foreignText: foreign_text};
+			}
+		} else if (navigator.clipboard?.readText) {
+			try {
+				let clipboard_text = await navigator.clipboard.readText();
+				let payload = Clipbench.parseOutlinerClipboard(clipboard_text);
+				if (payload && Clipbench.applyOutlinerClipboardPayload(payload)) {
+					return {valid: true, payload};
+				}
+				if (clipboard_text.length) {
+					Clipbench.clearOutlinerClipboardCache();
+					return {valid: false, foreignText: clipboard_text};
+				}
+			} catch (err) {
+				// Clipboard permission or an insecure context: use the same-session snapshot below.
+			}
+		}
+
+		if (Clipbench.groups && Clipbench.groups.length) {
+			return {valid: true, payload: {type: 'groups', content: Clipbench.groups, token: Clipbench.outliner_clipboard_token}};
+		}
+		if (Clipbench.elements && Clipbench.elements.length) {
+			return {valid: true, payload: {type: 'elements', content: Clipbench.elements, token: Clipbench.outliner_clipboard_token}};
+		}
+		return {valid: false};
 	},
 	copy(event, cut) {
 		let match = SharedActions.run('copy', event, cut);
@@ -210,7 +342,7 @@ export const Clipbench = {
 				Clipbench.pasteTextures();
 				break;
 			case 'outliner':
-				Clipbench.pasteOutliner(event);
+				await Clipbench.pasteOutliner(event);
 				break;
 			case 'image':
 				Clipbench.pasteImage(event);
@@ -223,9 +355,7 @@ export const Clipbench = {
 			return;
 		}
 		Clipbench.groups = groups.map(group => group.getSaveCopy(true))
-		if (isApp) {
-			clipboard.writeHTML(JSON.stringify({type: 'groups', content: Clipbench.groups}))
-		}
+		Clipbench.writeOutlinerClipboard('groups', Clipbench.groups);
 	},
 	setElements(arr) {
 		if (!arr) {
@@ -236,9 +366,7 @@ export const Clipbench = {
 			if (element.getTypeBehavior('duplicatable') == false) return;
 			Clipbench.elements.push(element.getSaveCopy())
 		})
-		if (isApp) {
-			clipboard.writeHTML(JSON.stringify({type: 'elements', content: Clipbench.elements}))
-		}
+		Clipbench.writeOutlinerClipboard('elements', Clipbench.elements);
 	},
 	setText(text) {
 		if (isApp) {
@@ -302,9 +430,18 @@ export const Clipbench = {
 		Undo.finishEdit('Paste mesh selection');
 		Canvas.updateView({elements: Mesh.selected, selection: true})
 	},
-	pasteOutliner(event) {
+	async pasteOutliner(event) {
+		let clipboard_state = await Clipbench.resolveOutlinerClipboard();
+		if (!clipboard_state.valid) {
+			if (clipboard_state.foreignText) {
+				Blockbench.dispatchEvent('paste_text', {text: clipboard_state.foreignText});
+			}
+			return;
+		}
+
 		let new_groups = [];
-		Undo.initEdit({outliner: true, elements: [], groups: new_groups, selection: true});
+		let new_elements = [];
+		Undo.initEdit({outliner: true, elements: new_elements, groups: new_groups, selection: true});
 		//Group
 		var target = 'root';
 		if (Group.first_selected) {
@@ -314,19 +451,6 @@ export const Clipbench = {
 			target = Outliner.selected[0]
 		}
 		Outliner.selected.length = 0
-		if (isApp) {
-			let raw = clipboard.readHTML()
-			try {
-				let data = JSON.parse(raw)
-				if (data.type === 'elements' && data.content) {
-					Clipbench.groups = undefined;
-					Clipbench.elements = data.content;
-				} else if (data.type === 'groups' && data.content) {
-					Clipbench.groups = data.content;
-					Clipbench.elements = [];
-				}
-			} catch (err) {}
-		}
 		if (Clipbench.groups) {
 			function iterate(obj, parent) {
 				if (obj.children) {
@@ -347,16 +471,16 @@ export const Clipbench = {
 					copy.createUniqueName();
 					Property.resetUniqueValues(copy.constructor, copy);
 					copy.preview_controller.updateTransform(copy);
+					new_elements.push(copy);
 					return copy;
 				}
 			}
 			for (let group_template of Clipbench.groups) {
 				let copy = iterate(group_template, target);
-				copy.multiSelect();
+				if (copy) copy.multiSelect();
 			}
 
 		} else if (Clipbench.elements && Clipbench.elements.length) {
-			let elements = [];
 			let new_elements_by_old_id = {};
 			for (let save of Clipbench.elements) {
 				if (!OutlinerElement.isTypePermitted(save.type)) continue;
@@ -369,7 +493,7 @@ export const Clipbench = {
 				Property.resetUniqueValues(copy.constructor, copy);
 				if (typeof save.isOpen == 'boolean') copy.isOpen = save.isOpen;
 				new_elements_by_old_id[save.uuid] = copy;
-				elements.push(copy);
+				new_elements.push(copy);
 			}
 			// Resolve hierarchy
 			for (let save of Clipbench.elements) {
@@ -382,33 +506,33 @@ export const Clipbench = {
 					}
 				}
 			}
-			Canvas.updateView({elements});
+			Canvas.updateView({elements: new_elements});
 		}
 
 		//Rotate Cubes
 		if (!Format.rotate_cubes) {
-			elements.forEach(cube => {
+			new_elements.forEach(cube => {
 				if (!cube.getTypeBehavior('cube_rotation_limit')) return;
 				cube.rotation.V3_set(0, 0, 0)
 			})
-			Canvas.updateView({elements, element_aspects: {transform: true}});
+			Canvas.updateView({elements: new_elements, element_aspects: {transform: true}});
 		}
 
 		//Canvas Limit
 		if (Format.cube_size_limiter && !settings.deactivate_size_limit.value) {
 
-			elements.forEach(s => {
+			new_elements.forEach(s => {
 				if (s.getTypeBehavior('cube_rotation_limit')) {
 					//Push elements into 3x3 block box
 					Format.cube_size_limiter.move(s);
 				}
 			})
-			Canvas.updateView({elements, element_aspects: {transform: true, geometry: true}});
+			Canvas.updateView({elements: new_elements, element_aspects: {transform: true, geometry: true}});
 		}
 
 		//Rotation Limit
 		if (Format.rotation_limit && Format.rotate_cubes) {
-			elements.forEach(cube => {
+			new_elements.forEach(cube => {
 				if (!cube.getTypeBehavior('cube_rotation_limit')) return;
 				if (!cube.rotation.allEqual(0)) {
 					var axis = getAxisNumber(cube.rotationAxis()) || 0;
@@ -418,10 +542,10 @@ export const Clipbench = {
 					cube.rotation[axis] = angle;
 				}
 			})
-			Canvas.updateView({elements, element_aspects: {transform: true}});
+			Canvas.updateView({elements: new_elements, element_aspects: {transform: true}});
 		}
 
-		Undo.finishEdit('Paste Elements', {outliner: true, elements: selected, groups: new_groups, selection: true});
+		Undo.finishEdit('Paste Elements', {outliner: true, elements: new_elements, groups: new_groups, selection: true});
 	},
 	pasteImage() {
 		function loadFromDataUrl(dataUrl) {

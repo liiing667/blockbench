@@ -643,13 +643,20 @@ var codec = new Codec('project', {
 		let new_elements = [];
 		let new_groups = [];
 		let new_textures = [];
+		let new_texture_groups = [];
+		let new_collections = [];
 		let new_animations = [];
+		let new_animation_controllers = [];
+		let animation_uuid_map = {};
 		let imported_format = Formats[model.meta.model_format];
 		Undo.initEdit({
 			elements: new_elements,
 			groups: new_groups,
 			textures: new_textures,
+			texture_groups: new_texture_groups,
+			collections: new_collections,
 			animations: Format.animation_mode && new_animations,
+			animation_controllers: new_animation_controllers,
 			outliner: true,
 			selection: true,
 			display_slots: Format.display_mode && displayReferenceObjects.slots
@@ -695,7 +702,8 @@ var codec = new Codec('project', {
 
 		if (model.texture_groups) {
 			model.texture_groups.forEach(tex_group => {
-				new TextureGroup(tex_group, tex_group.uuid).add(false);
+				let texture_group = new TextureGroup(tex_group, tex_group.uuid).add(false);
+				new_texture_groups.push(texture_group);
 			})
 		}
 		if (model.textures) {
@@ -804,8 +812,14 @@ var codec = new Codec('project', {
 		}
 		if (model.collections instanceof Array) {
 			for (let collection_data of model.collections) {
-				let collection = new Collection(collection_data, collection_data.uuid);
+				let collection_uuid = collection_data.uuid;
+				if (Collection.all.find(collection => collection.uuid == collection_uuid)) {
+					collection_uuid = guid();
+					collection_data.uuid = collection_uuid;
+				}
+				let collection = new Collection(collection_data, collection_uuid);
 				collection.add();
+				new_collections.push(collection);
 				for (let i = 0; i < collection.children.length; i++) {
 					if (uuid_map[collection.children[i]]) {
 						collection.children[i] = uuid_map[collection.children[i]];
@@ -815,17 +829,20 @@ var codec = new Codec('project', {
 		}
 		if (model.animations && Format.animation_mode) {
 			model.animations.forEach(ani => {
+				// Animator keys are outliner node UUIDs. Remap them together with the
+				// imported groups/elements so the new animation cannot target originals.
+				if (ani.animators instanceof Object) {
+					let remapped_animators = {};
+					for (let animator_uuid in ani.animators) {
+						remapped_animators[uuid_map[animator_uuid] || animator_uuid] = ani.animators[animator_uuid];
+					}
+					ani.animators = remapped_animators;
+				}
 				var base_ani = new Animation();
 				if (Animation.all.find(a => a.uuid == ani.uuid)) {
+					let old_animation_uuid = ani.uuid;
 					ani.uuid = guid();
-				}
-				if (base_ani.animators) {
-					for (let key in base_ani.animators) {
-						if (uuid_map[key]) {
-							base_ani.animators[uuid_map[key]] = base_ani.animators[key];
-							delete base_ani.animators[key];
-						}
-					}
+					animation_uuid_map[old_animation_uuid] = ani.uuid;
 				}
 				base_ani.uuid = ani.uuid;
 				base_ani.extend(ani).add();
@@ -834,6 +851,17 @@ var codec = new Codec('project', {
 		}
 		if (model.animation_controllers) {
 			model.animation_controllers.forEach(ani => {
+				if (ani.states instanceof Array) {
+					for (let state_data of ani.states) {
+						if (state_data.animations instanceof Array) {
+							for (let binding of state_data.animations) {
+								if (binding && typeof binding == 'object' && animation_uuid_map[binding.animation]) {
+									binding.animation = animation_uuid_map[binding.animation];
+								}
+							}
+						}
+					}
+				}
 				var base_ani = new AnimationController()
 				if (AnimationController.all.find(a => a.uuid == ani.uuid)) {
 					ani.uuid = guid();
@@ -843,6 +871,7 @@ var codec = new Codec('project', {
 				if (isApp && Format.animation_files) {
 					base_ani.saved_name = base_ani.name;
 				}
+				new_animation_controllers.push(base_ani);
 			})
 		}
 		if (Format.bone_rig) {
