@@ -133,6 +133,7 @@ var codec = new Codec('project', {
 		}
 	},
 	export() {
+		let export_context = this.context;
 		Blockbench.export({
 			resource_id: 'model',
 			type: this.name,
@@ -140,47 +141,84 @@ var codec = new Codec('project', {
 			name: this.fileName(),
 			startpath: this.startPath(),
 			content: isApp ? null : this.compile(),
-			custom_writer: isApp ? (content, path) => {
-				// Path needs to be changed before compiling for relative resource paths
+			custom_writer: isApp ? (content, path, callback) => {
+				// The save path and name are changed only while compiling, because
+				// relative asset paths are resolved against them. They are restored
+				// if the overwrite is canceled, and are persisted by afterSave() only
+				// after the write actually succeeded.
+				let old_save_path = Project.save_path;
+				let old_name = Project.name;
 				Project.save_path = path;
 				Project.name = pathToName(path, false);
-				content = this.compile();
-				this.write(content, path);
+				try {
+					content = this.compile();
+				} finally {
+					Project.save_path = old_save_path;
+					Project.name = old_name;
+				}
+				this.write(content, path, (success, written_path) => {
+					if (success) callback?.(written_path || path);
+				}, export_context);
 			} : null,
-		}, path => this.afterDownload(path))
+		}, path => this.afterDownload(path, export_context))
 	},
 	async exportCollection(collection) {
+		let previous_context = this.context;
+		let old_save_path = Project.save_path;
 		this.context = collection;
-		Blockbench.export({
-			resource_id: 'model',
-			type: this.name,
-			extensions: [this.extension],
-			name: this.fileName(),
-			startpath: this.startPath(),
-			content: isApp ? null : this.compile({collection_only: collection}),
-			custom_writer: isApp ? (content, path) => {
-				// Path needs to be changed before compiling for relative resource paths
-				let old_save_path = Project.save_path;
-				Project.save_path = path;
-				content = this.compile({collection_only: collection});
-				this.write(content, path);
-				this.context = null;
-				Project.save_path = old_save_path;
-			} : null,
-		}, path => this.afterDownload(path));
+		try {
+			Blockbench.export({
+				resource_id: 'model',
+				type: this.name,
+				extensions: [this.extension],
+				name: this.fileName(),
+				startpath: this.startPath(),
+				content: isApp ? null : this.compile({collection_only: collection}),
+				custom_writer: isApp ? (content, path, callback) => {
+					// Compiling a collection must not move the project's save path to
+					// the collection file. Only use the target path temporarily.
+					Project.save_path = path;
+					try {
+						content = this.compile({collection_only: collection});
+					} finally {
+						Project.save_path = old_save_path;
+					}
+					this.write(content, path, (success, written_path) => {
+						if (success) callback?.(written_path || path);
+					}, collection);
+				} : null,
+			}, path => this.afterDownload(path, collection));
+		} finally {
+			this.context = previous_context;
+			Project.save_path = old_save_path;
+		}
 	},
 	async writeCollection(collection) {
 		if (!collection.export_path) {
 			console.warn('No path specified');
 			return;
 		}
-		this.context = collection;
+		let previous_context = this.context;
 		let old_save_path = Project.save_path;
-		let content = this.compile({collection_only: collection});
-		this.write(content, collection.export_path);
-		this.context = null;
-		collection.saved = true;
-		Project.save_path = old_save_path;
+		this.context = collection;
+		try {
+			Project.save_path = collection.export_path;
+			let content;
+			try {
+				content = this.compile({collection_only: collection});
+			} finally {
+				Project.save_path = old_save_path;
+			}
+			await new Promise(resolve => {
+				this.write(content, collection.export_path, (success) => {
+					if (success) collection.saved = true;
+					resolve();
+				}, collection);
+			});
+		} finally {
+			this.context = previous_context;
+			Project.save_path = old_save_path;
+		}
 	},
 	compile(options) {
 		if (!options) options = 0;

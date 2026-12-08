@@ -2,6 +2,271 @@ import { Filesystem } from "../file_system";
 import { shell } from "../native_apis";
 import { Extruder } from './extrude_image'
 
+// MARK: Asset Archive
+
+const ZIP_CRC_TABLE = (() => {
+	let table = new Uint32Array(256);
+	for (let i = 0; i < 256; i++) {
+		let c = i;
+		for (let j = 0; j < 8; j++) {
+			c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+		}
+		table[i] = c >>> 0;
+	}
+	return table;
+})();
+
+function updateZipCRC(crc, bytes) {
+	for (let i = 0; i < bytes.length; i++) {
+		crc = ZIP_CRC_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+	}
+	return crc;
+}
+
+async function getBlobCRC32(blob) {
+	let crc = 0xFFFFFFFF;
+	if (typeof blob.stream === 'function') {
+		let reader = blob.stream().getReader();
+		while (true) {
+			let {done, value} = await reader.read();
+			if (done) break;
+			if (value) crc = updateZipCRC(crc, value);
+		}
+	} else {
+		crc = updateZipCRC(crc, new Uint8Array(await blob.arrayBuffer()));
+	}
+	return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function setZipUInt32(view, offset, value) {
+	view.setUint32(offset, value >>> 0, true);
+}
+
+function getZipLocalHeader(name_bytes, crc, size) {
+	let header = new Uint8Array(30 + name_bytes.length);
+	let view = new DataView(header.buffer);
+	setZipUInt32(view, 0, 0x04034B50);
+	view.setUint16(4, 20, true);
+	view.setUint16(6, 0x0800, true);
+	view.setUint16(8, 0, true);
+	view.setUint16(10, 0, true);
+	view.setUint16(12, 0x21, true);
+	setZipUInt32(view, 14, crc);
+	setZipUInt32(view, 18, size);
+	setZipUInt32(view, 22, size);
+	view.setUint16(26, name_bytes.length, true);
+	view.setUint16(28, 0, true);
+	header.set(name_bytes, 30);
+	return header;
+}
+
+function getZipCentralHeader(name_bytes, crc, size, offset) {
+	let header = new Uint8Array(46 + name_bytes.length);
+	let view = new DataView(header.buffer);
+	setZipUInt32(view, 0, 0x02014B50);
+	view.setUint16(4, 20, true);
+	view.setUint16(6, 20, true);
+	view.setUint16(8, 0x0800, true);
+	view.setUint16(10, 0, true);
+	view.setUint16(12, 0, true);
+	view.setUint16(14, 0x21, true);
+	setZipUInt32(view, 16, crc);
+	setZipUInt32(view, 20, size);
+	setZipUInt32(view, 24, size);
+	view.setUint16(28, name_bytes.length, true);
+	view.setUint16(30, 0, true);
+	view.setUint16(32, 0, true);
+	view.setUint16(34, 0, true);
+	view.setUint16(36, 0, true);
+	setZipUInt32(view, 38, 0);
+	setZipUInt32(view, 42, offset);
+	header.set(name_bytes, 46);
+	return header;
+}
+
+function getZipEndOfCentralDirectory(entry_count, size, offset) {
+	let header = new Uint8Array(22);
+	let view = new DataView(header.buffer);
+	setZipUInt32(view, 0, 0x06054B50);
+	view.setUint16(4, 0, true);
+	view.setUint16(6, 0, true);
+	view.setUint16(8, entry_count, true);
+	view.setUint16(10, entry_count, true);
+	setZipUInt32(view, 12, size);
+	setZipUInt32(view, 16, offset);
+	view.setUint16(20, 0, true);
+	return header;
+}
+
+function sanitizeArchiveFileName(name) {
+	name = String(name || '').replace(/[\\/:*?"<>|\x00-\x1F]/g, '_').replace(/^\.+/, '').trim();
+	return name || 'file';
+}
+
+function getUniqueArchiveFileName(base_name, extension, used_names) {
+	base_name = sanitizeArchiveFileName(base_name);
+	let index = 1;
+	let file_name = `${base_name}.${extension}`;
+	while (used_names.has(file_name.toLowerCase())) {
+		index++;
+		file_name = `${base_name}-${index}.${extension}`;
+	}
+	used_names.add(file_name.toLowerCase());
+	return file_name;
+}
+
+function getTextureArchiveBaseName(texture, index) {
+	let name = texture.name || (texture.path ? pathToName(texture.path, false) : '');
+	return pathToName(name, false) || `texture_${index + 1}`;
+}
+
+async function getTextureArchiveBlob(texture) {
+	let source = texture.source;
+	if (typeof source === 'string' && source.length) {
+		if (source.startsWith('data:') || source.startsWith('blob:')) {
+			try {
+				let response = await fetch(source);
+				let blob = await response.blob();
+				if (blob.size) return blob;
+			} catch (err) {
+				// Fall back to decoding the data URL manually below.
+			}
+			if (source.startsWith('data:')) {
+				let comma_index = source.indexOf(',');
+				if (comma_index !== -1) {
+					let metadata = source.slice(5, comma_index);
+					let data = source.slice(comma_index + 1);
+					if (metadata.includes(';base64')) {
+						let binary = atob(data);
+						let bytes = new Uint8Array(binary.length);
+						for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+						return new Blob([bytes], {type: metadata.split(';')[0] || 'image/png'});
+					}
+					return new Blob([decodeURIComponent(data)], {type: metadata || 'image/png'});
+				}
+			}
+		}
+	}
+	if (texture.canvas?.toBlob) {
+		return await new Promise((resolve, reject) => {
+			texture.canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Could not encode texture')), 'image/png');
+		});
+	}
+	throw new Error(`Could not read texture "${texture.name || texture.uuid}"`);
+}
+
+async function getArchiveContentBlob(content) {
+	if (content instanceof Blob) return content;
+	if (content instanceof ArrayBuffer) return new Blob([content]);
+	if (ArrayBuffer.isView(content)) return new Blob([content]);
+	if (typeof content === 'string') return new Blob([content]);
+	return new Blob([String(content ?? '')]);
+}
+
+async function compileAssetArchiveContent(used_names) {
+	let textures = Texture.all;
+	let texture_names = textures.map((texture, index) => {
+		return getUniqueArchiveFileName(getTextureArchiveBaseName(texture, index), 'png', used_names);
+	});
+	let old_names = textures.map(texture => texture.name);
+	let old_internal = textures.map(texture => texture.internal);
+
+	let content;
+	try {
+		textures.forEach((texture, index) => {
+			texture.name = texture_names[index];
+			// On web, internal textures always serialize their source. For an
+			// asset archive the images are stored separately, so suppressing the
+			// embedded copy is important for both correctness and memory usage.
+			if (Format.codec.id == 'project') texture.internal = false;
+		});
+		// Asset archives store textures as separate files. Do not embed them in
+		// the model as well, which would duplicate every image and make the
+		// export use much more memory than necessary.
+		let result;
+		if (Format.codec.id == 'project') {
+			result = Format.codec.compile({bitmaps: false, absolute_paths: false});
+		} else {
+			result = Format.codec.compile();
+		}
+		content = (result && typeof result.then == 'function') ? await result : result;
+	} finally {
+		textures.forEach((texture, index) => {
+			texture.name = old_names[index];
+			texture.internal = old_internal[index];
+		});
+	}
+
+	if (Format.codec.id == 'project' && typeof content == 'string') {
+		try {
+			let model = JSON.parse(content);
+			if (Array.isArray(model.textures)) {
+				model.textures.forEach((texture, index) => {
+					let file_name = texture_names[index];
+					if (!file_name) return;
+					texture.name = file_name;
+					texture.path = file_name;
+					texture.relative_path = file_name;
+					delete texture.source;
+				});
+				content = compileJSON(model, {small: true});
+			}
+		} catch (err) {
+			console.error('Could not update asset archive texture references', err);
+		}
+	}
+	return {content, texture_names};
+}
+
+async function exportAssetArchive() {
+	let used_names = new Set();
+	let model_name = getUniqueArchiveFileName(
+		pathToName(Format.codec.fileName() || 'model', false),
+		Format.codec.extension || 'json',
+		used_names
+	);
+	let {content, texture_names} = await compileAssetArchiveContent(used_names);
+
+	let entries = [{name: model_name, blob: await getArchiveContentBlob(content)}];
+	for (let i = 0; i < Texture.all.length; i++) {
+		entries.push({name: texture_names[i], blob: await getTextureArchiveBlob(Texture.all[i])});
+	}
+
+	let zip_parts = [];
+	let central_records = [];
+	let offset = 0;
+	let encoder = new TextEncoder();
+	for (let entry of entries) {
+		let name_bytes = encoder.encode(entry.name);
+		let crc = await getBlobCRC32(entry.blob);
+		let size = entry.blob.size;
+		let local_header = getZipLocalHeader(name_bytes, crc, size);
+		zip_parts.push(local_header, entry.blob);
+		central_records.push({name_bytes, crc, size, offset});
+		offset += local_header.length + size;
+	}
+
+	let central_directory = [];
+	let central_offset = offset;
+	for (let record of central_records) {
+		let header = getZipCentralHeader(record.name_bytes, record.crc, record.size, record.offset);
+		central_directory.push(header);
+		offset += header.length;
+	}
+	zip_parts.push(...central_directory);
+	zip_parts.push(getZipEndOfCentralDirectory(entries.length, offset - central_offset, central_offset));
+
+	Blockbench.export({
+		type: 'Zip Archive',
+		extensions: ['zip'],
+		name: 'assets',
+		startpath: Project.export_path,
+		content: new Blob(zip_parts, {type: 'application/zip'}),
+		savetype: 'zip'
+	})
+	Project.saved = true;
+}
+
 //Import
 export function setupDragHandlers() {
 	Blockbench.addDragHandler(
@@ -475,28 +740,7 @@ BARS.defineActions(function() {
 			icon: 'archive',
 			category: 'file',
 			condition: _ => Format && Format.codec,
-			click: function() {
-				var archive = new JSZip();
-				var content = Format.codec.compile()
-				var name = `${Format.codec.fileName()}.${Format.codec.extension}`
-				archive.file(name, content)
-				Texture.all.forEach(tex => {
-					if (tex.mode === 'bitmap') {
-						archive.file(pathToName(tex.name) + '.png', tex.source.replace('data:image/png;base64,', ''), {base64: true});
-					}
-				})
-				archive.generateAsync({type: 'blob'}).then(content => {
-					Blockbench.export({
-						type: 'Zip Archive',
-						extensions: ['zip'],
-						name: 'assets',
-						startpath: Project.export_path,
-						content: content,
-						savetype: 'zip'
-					})
-					Project.saved = true;
-				})
-			}
+			click: exportAssetArchive
 		})
 	}
 

@@ -1414,7 +1414,7 @@ var codec = new Codec('bedrock', {
 				i++;
 			}
 		} catch (err) {
-			var answer = dialog.showMessageBox(currentwindow, {
+			var answer = dialog.showMessageBoxSync(currentwindow, {
 				type: 'warning',
 				buttons: [
 					tl('message.bedrock_overwrite_error.overwrite'),
@@ -1426,7 +1426,7 @@ var codec = new Codec('bedrock', {
 				noLink: false
 			})
 			if (answer === 1) {
-				return;
+				return false;
 			}
 		}
 		if (data && index !== undefined) {
@@ -1458,6 +1458,7 @@ var codec = new Codec('bedrock', {
 			content = autoStringify(data)
 		}
 		Blockbench.writeFile(path, {content}, cb);
+		return true;
 	},
 	parse(data, path, args = {}) {
 		if (Format != Formats.bedrock && Format != Formats.bedrock_block) Formats.bedrock.select()
