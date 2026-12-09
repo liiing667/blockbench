@@ -654,13 +654,27 @@ UndoSystem.save = class {
 
 		if (this.layers) {
 			let affected_textures = [];
+			let tile_rects = new Map();
 			for (let uuid in this.layers) {
 				if (reference.layers[uuid]) {
 					let tex = Texture.all.find(tex => tex.uuid == this.layers[uuid].texture);
 					let layer = tex && tex.layers.find(l => l.uuid == uuid);
 					if (layer) {
-						layer.extend(this.layers[uuid]);
+						let copy = this.layers[uuid];
+						layer.extend(copy);
 						affected_textures.safePush(tex);
+						if (copy.image_tiles && copy.image_tiles_rect) {
+							let rect = tile_rects.get(tex);
+							let source = copy.image_tiles_rect;
+							if (!rect) {
+								tile_rects.set(tex, source.slice());
+							} else {
+								rect[0] = Math.min(rect[0], source[0]);
+								rect[1] = Math.min(rect[1], source[1]);
+								rect[2] = Math.max(rect[2], source[2]);
+								rect[3] = Math.max(rect[3], source[3]);
+							}
+						}
 					}
 				}
 			}
@@ -669,8 +683,17 @@ UndoSystem.save = class {
 					// If the source file was overwritten by more recent changes, make sure to display the original data
 					tex.convertToInternal(this.layers[uuid].image_data);
 				}*/
-				tex.updateLayerChanges(true);
-				tex.updateSource();
+				let rect = tile_rects.get(tex);
+				if (rect) {
+					// Tile undo restores exact pixels without re-encoding the
+					// whole composite. Refresh only the union of touched tiles.
+					tex.updateLayerRegion(rect);
+					tex.markSourceDirty();
+					tex.requestMaterialUpdate();
+				} else {
+					tex.updateLayerChanges(true);
+					tex.updateSource();
+				}
 				tex.keep_size = true;
 				tex.syncToOtherProject();
 			})

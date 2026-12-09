@@ -276,6 +276,23 @@ export class TextureLayer extends TextureLayerItem {
 			}
 			this.ctx.putImageData(image_data, 0, 0);
 
+		} else if (data.image_tiles) {
+			// Stroke undo payload: only the 32x32 tiles touched by the stroke.
+			// The canvas keeps its dimensions unless the recorded snapshot says
+			// otherwise (which only happens for full-image fallback snapshots).
+			if (data.width && data.height && (this.canvas.width !== data.width || this.canvas.height !== data.height)) {
+				this.canvas.width = data.width;
+				this.canvas.height = data.height;
+			}
+			let tiles = data.image_tiles;
+			let values = tiles instanceof Map ? tiles.values() : Object.values(tiles);
+			for (let tile of values) {
+				if (!tile || !tile.data) continue;
+				let image_data = tile.data instanceof ImageData
+					? tile.data
+					: new ImageData(new Uint8ClampedArray(tile.data.data ?? tile.data), tile.w, tile.h);
+				this.ctx.putImageData(image_data, tile.x, tile.y);
+			}
 		} else if (data.data_url) {
 			this.canvas.width = data.width || 16;
 			this.canvas.height = data.height || 16;

@@ -308,6 +308,7 @@ export class Texture {
 			copy.selected_layer = this.selected_layer?.uuid;
 		}
 		if (bitmap || this.internal) {
+			if (bitmap) this.ensureSource();
 			copy.source = this.source
 			if (!this.layers_enabled) {
 				copy.image_data = this.getDataURL();
@@ -316,6 +317,7 @@ export class Texture {
 		return copy
 	}
 	getSaveCopy(bitmap) {
+		if (bitmap || this.internal) this.ensureSource();
 		let copy = {
 			name: undefined,
 			path: undefined,
@@ -1799,6 +1801,7 @@ export class Texture {
 		if (isApp && !this.internal) {
 			return this.canvas.toDataURL('image/png', 1);
 		} else {
+			this.ensureSource();
 			return this.source;
 		}
 	}
@@ -1847,6 +1850,134 @@ export class Texture {
 			this.updateImageFromCanvas();
 		}
 		if (UVEditor.vue.texture == this) UVEditor.updateOverlayCanvas();
+	}
+	/**
+	 * Mark the serialized source as stale without converting the canvas to a
+	 * data URL. Painting uses this so brush input never pays for a full PNG
+	 * encode; the source is refreshed only when it is actually needed.
+	 */
+	markSourceDirty() {
+		this.source_dirty = true;
+		this.saved = false;
+		// Refresh the cached data URL once the painting interaction has gone
+		// idle. Reading getDataURL()/saving does this synchronously anyway;
+		// this only keeps thumbnails and other source-based previews current
+		// without encoding a full texture between brush inputs.
+		if (this.source_refresh_timeout) clearTimeout(this.source_refresh_timeout);
+		this.source_refresh_timeout = setTimeout(() => {
+			this.source_refresh_timeout = null;
+			if (!this.source_dirty) return;
+			let painter = globalThis.Painter;
+			if (painter && (painter.brushChanges || (painter.current && painter.current.stroke_undo))) {
+				this.markSourceDirty();
+				return;
+			}
+			this.ensureSource();
+		}, 1200);
+		return this;
+	}
+	ensureSource() {
+		if (!this.source_dirty) return this.source;
+		if (this.layers_enabled && this.width) {
+			this.updateLayerChanges();
+		}
+		this.internal = true;
+		this.source = this.canvas.toDataURL('image/png', 1);
+		this.source_dirty = false;
+		return this.source;
+	}
+	requestMaterialUpdate() {
+		if (typeof Format !== 'undefined' && Format.image_editor) return;
+		if (this.material_update_pending) return;
+		this.material_update_pending = true;
+		let update = () => {
+			this.material_update_pending = false;
+			let mat = this.getOwnMaterial();
+			if (mat && mat.map) mat.map.needsUpdate = true;
+		};
+		if (typeof requestAnimationFrame === 'function') {
+			requestAnimationFrame(update);
+		} else {
+			setTimeout(update, 16);
+		}
+	}
+	/**
+	 * Recomposite just one region of the layered texture. The region is given
+	 * as [x0, y0, x1, y1] in texture pixels. Recomputing from the layers makes
+	 * the result independent of whatever was previously in that region, so
+	 * opacity, blend modes and alpha masks stay identical to a full composite.
+	 */
+	updateLayerRegion(rect) {
+		if (!this.layers_enabled || this.width == 0 || !rect) return false;
+		let x0 = Math.max(0, Math.floor(rect[0]));
+		let y0 = Math.max(0, Math.floor(rect[1]));
+		let x1 = Math.min(this.width, Math.ceil(rect[2]));
+		let y1 = Math.min(this.height, Math.ceil(rect[3]));
+		if (x1 <= x0 || y1 <= y0) return false;
+		let w = x1 - x0, h = y1 - y0;
+		let ctx = this.ctx;
+		ctx.save();
+		ctx.setTransform(1, 0, 0, 1, 0, 0);
+		ctx.globalAlpha = 1;
+		ctx.globalCompositeOperation = 'source-over';
+		ctx.filter = '';
+		ctx.clearRect(x0, y0, w, h);
+		ctx.beginPath();
+		ctx.rect(x0, y0, w, h);
+		ctx.clip();
+
+		for (let layer of this.layers) {
+			if (layer.type != 'pixel_layer' || layer.visible == false || layer.opacity == 0) continue;
+			if (layer.blend_mode == 'alpha_mask') {
+				let opacity_factor = layer.opacity / 100;
+				let mx0 = Math.max(x0, layer.offset[0]);
+				let my0 = Math.max(y0, layer.offset[1]);
+				let mx1 = Math.min(x1, layer.offset[0] + layer.canvas.width);
+				let my1 = Math.min(y1, layer.offset[1] + layer.canvas.height);
+				if (mx1 > mx0 && my1 > my0) {
+					let composite_data = ctx.getImageData(x0, y0, w, h);
+					let mask = layer.ctx.getImageData(mx0 - layer.offset[0], my0 - layer.offset[1], mx1 - mx0, my1 - my0);
+					let target = composite_data.data, mask_data = mask.data;
+					let mask_w = mx1 - mx0;
+					for (let py = my0; py < my1; py++) {
+						let target_row = (py - y0) * w;
+						let mask_row = (py - my0) * mask_w;
+						for (let px = mx0; px < mx1; px++) {
+							let value = mask_data[(mask_row + (px - mx0)) * 4];
+							target[(target_row + (px - x0)) * 4 + 3] *= (value / 255) * opacity_factor;
+						}
+					}
+					ctx.putImageData(composite_data, x0, y0);
+				}
+				continue;
+			}
+			ctx.filter = `opacity(${layer.opacity / 100})`;
+			ctx.globalCompositeOperation = Painter.getBlendModeCompositeOperation(layer.blend_mode);
+			ctx.imageSmoothingEnabled = false;
+			if (layer.scale[0] == 1 && layer.scale[1] == 1) {
+				let ix0 = Math.max(x0, layer.offset[0]);
+				let iy0 = Math.max(y0, layer.offset[1]);
+				let ix1 = Math.min(x1, layer.offset[0] + layer.canvas.width);
+				let iy1 = Math.min(y1, layer.offset[1] + layer.canvas.height);
+				if (ix1 > ix0 && iy1 > iy0) {
+					ctx.drawImage(
+						layer.canvas,
+						ix0 - layer.offset[0], iy0 - layer.offset[1], ix1 - ix0, iy1 - iy0,
+						ix0, iy0, ix1 - ix0, iy1 - iy0
+					);
+				}
+			} else {
+				ctx.drawImage(layer.canvas, layer.offset[0], layer.offset[1], layer.scaled_width, layer.scaled_height);
+			}
+		}
+		ctx.filter = '';
+		ctx.globalCompositeOperation = 'source-over';
+		ctx.restore();
+		this.requestMaterialUpdate();
+		if (UVEditor.vue.texture == this && UVEditor.overlay_canvas_mode) {
+			UVEditor.updateOverlayCanvas();
+		}
+		return true;
 	}
 	updateChangesAfterEdit() {
 		if (this.layers_enabled) {

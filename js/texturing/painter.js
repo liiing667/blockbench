@@ -29,6 +29,10 @@ export const Painter = {
 		Painter.current.texture = texture;
 		Painter.current.offset = offset;
 
+		// Painting brushes are coalesced into a single incremental refresh per
+		// input event. Reset the region tracked by that coalescing here so a
+		// full layer composite is never needed while the stroke is in progress.
+		if (options.use_cache) Painter.current.dirty_rect = null;
 		callback(canvas, Painter.current);
 
 		Blockbench.dispatchEvent('edit_texture', {texture, options, canvas, ctx, offset});
@@ -38,15 +42,157 @@ export const Painter = {
 		}
 
 		if (options.no_undo && options.use_cache) {
-			texture.updateLayerChanges();
-			let map = texture.getOwnMaterial().map;
-			map.needsUpdate = true;
-			UVEditor.vue.updateTextureCanvas();
+			let dirty = Painter.current.dirty_rect;
+			if (dirty && texture.layers_enabled) {
+				// Only the pixels touched by this input event are recomposited.
+				// This keeps layer opacity, blend modes and alpha masks correct
+				// without re-rasterizing or re-encoding the whole texture.
+				texture.updateLayerRegion(dirty);
+				Painter.current.dirty_rect = null;
+			} else if (texture.layers_enabled) {
+				texture.updateLayerChanges();
+			} else {
+				texture.requestMaterialUpdate();
+			}
 		} else {
 			texture.updateChangesAfterEdit();
 			if (!options.no_undo && !options.no_undo_finish) {
 				Undo.finishEdit(edit_name)
 			}
+		}
+	},
+
+	/**
+	 * Expand the region that needs to be recomposited for the current input
+	 * event. Coordinates are in texture space.
+	 */
+	markDirty(x, y, w, h) {
+		let stroke = Painter.current.stroke_undo;
+		if (!stroke || w <= 0 || h <= 0) return;
+		let x0 = Math.floor(x), y0 = Math.floor(y);
+		let x1 = Math.ceil(x + w), y1 = Math.ceil(y + h);
+		let dirty = Painter.current.dirty_rect;
+		if (!dirty) {
+			Painter.current.dirty_rect = [x0, y0, x1, y1];
+		} else {
+			if (x0 < dirty[0]) dirty[0] = x0;
+			if (y0 < dirty[1]) dirty[1] = y0;
+			if (x1 > dirty[2]) dirty[2] = x1;
+			if (y1 > dirty[3]) dirty[3] = y1;
+		}
+		let bounds = stroke.bounds;
+		if (!bounds) {
+			stroke.bounds = [x0, y0, x1, y1];
+		} else {
+			if (x0 < bounds[0]) bounds[0] = x0;
+			if (y0 < bounds[1]) bounds[1] = y0;
+			if (x1 > bounds[2]) bounds[2] = x1;
+			if (y1 > bounds[3]) bounds[3] = y1;
+		}
+	},
+	/**
+	 * Start collecting the pixels changed by a brush stroke so that the undo
+	 * entry can stay proportional to the painted area instead of to a full
+	 * 2048x2048 RGBA layer.
+	 */
+	beginStrokeUndo(texture, layer) {
+		let stroke = {
+			texture: texture,
+			layer: layer,
+			bounds: null,
+			tiles: new Map(),
+			tile_size: 32,
+			width: layer.width,
+			height: layer.height,
+			offset: layer.offset.slice(),
+			full_before: null,
+			full_after: null
+		};
+		// A layer smaller than the texture can grow during the stroke. In that
+		// rare case tile coordinates would move, so keep a complete snapshot
+		// (the layer is small) and fall back to it if the canvas is resized.
+		if (layer.width !== texture.width || layer.height !== texture.height) {
+			stroke.full_before = layer.ctx.getImageData(0, 0, layer.width, layer.height);
+		}
+		Painter.current.stroke_undo = stroke;
+		Painter.current.dirty_rect = null;
+		return stroke;
+	},
+	/**
+	 * Capture the original pixels of every 32x32 tile touched by a brush dab
+	 * before the dab is applied. The first capture wins, so overlapping dabs
+	 * still restore the state from before the stroke started.
+	 */
+	captureUndoTiles(ctx, local_x, local_y, w, h) {
+		let stroke = Painter.current.stroke_undo;
+		if (!stroke || stroke.full_before || ctx !== stroke.layer.ctx) return;
+		if (w <= 0 || h <= 0) return;
+		let size = stroke.tile_size;
+		let max_w = ctx.canvas.width, max_h = ctx.canvas.height;
+		let x0 = Math.max(0, Math.floor(local_x));
+		let y0 = Math.max(0, Math.floor(local_y));
+		let x1 = Math.min(max_w, Math.ceil(local_x + w));
+		let y1 = Math.min(max_h, Math.ceil(local_y + h));
+		for (let ty = Math.floor(y0 / size); ty < Math.ceil(y1 / size); ty++) {
+			for (let tx = Math.floor(x0 / size); tx < Math.ceil(x1 / size); tx++) {
+				let key = tx + ',' + ty;
+				if (stroke.tiles.has(key)) continue;
+				let rx = tx * size, ry = ty * size;
+				let rw = Math.min(size, max_w - rx);
+				let rh = Math.min(size, max_h - ry);
+				if (rw <= 0 || rh <= 0) continue;
+				stroke.tiles.set(key, {
+					x: rx, y: ry, w: rw, h: rh,
+					data: stroke.layer.ctx.getImageData(rx, ry, rw, rh)
+				});
+			}
+		}
+	},
+	finalizeStrokeUndo() {
+		let stroke = Painter.current.stroke_undo;
+		if (!stroke) return null;
+		let layer = stroke.layer;
+		let resized = layer.width !== stroke.width || layer.height !== stroke.height
+			|| layer.offset[0] !== stroke.offset[0] || layer.offset[1] !== stroke.offset[1];
+		if (stroke.full_before || resized) {
+			stroke.full_after = layer.ctx.getImageData(0, 0, layer.width, layer.height);
+			stroke.full_width = layer.width;
+			stroke.full_height = layer.height;
+			return stroke;
+		}
+		let after = new Map();
+		for (let [key, tile] of stroke.tiles) {
+			let rw = Math.min(tile.w, layer.width - tile.x);
+			let rh = Math.min(tile.h, layer.height - tile.y);
+			if (rw <= 0 || rh <= 0) continue;
+			after.set(key, {
+				x: tile.x, y: tile.y, w: rw, h: rh,
+				data: layer.ctx.getImageData(tile.x, tile.y, rw, rh)
+			});
+		}
+		stroke.after = after;
+		return stroke;
+	},
+	/**
+	 * Attach the before/after pixel snapshots to an undo entry. When the layer
+	 * stayed the same size the payload is the list of touched tiles, otherwise
+	 * the complete snapshots collected by finalizeStrokeUndo are used.
+	 */
+	attachStrokeUndo(entry, stroke) {
+		if (!entry || !stroke) return;
+		let before_copy = entry.before?.layers?.[stroke.layer.uuid];
+		let after_copy = entry.post?.layers?.[stroke.layer.uuid];
+		if (!before_copy || !after_copy) return;
+		if (stroke.after) {
+			before_copy.image_tiles = stroke.tiles;
+			after_copy.image_tiles = stroke.after;
+			before_copy.image_tiles_rect = stroke.bounds;
+			after_copy.image_tiles_rect = stroke.bounds;
+			before_copy.image_tile_size = stroke.tile_size;
+			after_copy.image_tile_size = stroke.tile_size;
+		} else if (stroke.full_after && stroke.full_before) {
+			before_copy.image_data = stroke.full_before;
+			after_copy.image_data = stroke.full_after;
 		}
 	},
 
@@ -234,13 +380,28 @@ export const Painter = {
 			return;
 		}
 		
-		let undo_aspects = {selected_texture: true, bitmap: true};
-		if (texture.layers_enabled && texture.layers[0]) {
-			undo_aspects.layers = [texture.getActiveLayer()];
+		let active_layer = texture.layers_enabled && texture.layers[0] ? texture.getActiveLayer() : null;
+		// Built-in brush/eraser strokes only touch pixels beneath their dabs.
+		// Record just those tiles instead of copying both full 2048x2048
+		// layer bitmaps for every stroke. Shape, gradient and fill tools still
+		// use the regular bitmap snapshot below.
+		let tile_undo = active_layer
+			&& Toolbox.selected.brush
+			&& Toolbox.selected.id !== 'fill_tool'
+			&& Toolbox.selected.id !== 'draw_shape_tool'
+			&& Toolbox.selected.id !== 'gradient_tool';
+		let undo_aspects = {selected_texture: true, bitmap: !tile_undo};
+		if (active_layer) {
+			undo_aspects.layers = [active_layer];
 		} else {
 			undo_aspects.textures = [texture];
 		}
 		Undo.initEdit(undo_aspects);
+		if (tile_undo) {
+			Painter.beginStrokeUndo(texture, active_layer);
+		} else {
+			delete Painter.current.stroke_undo;
+		}
 		Painter.current.start_event = event;
 		Painter.current.use_screen_projection = !!data && Toolbox.selected.brush?.screen_space && BarItems.screen_space_brush_projection.value;
 		Painter.brushChanges = false;
@@ -338,6 +499,8 @@ export const Painter = {
 		PointerTarget.endTarget();
 		if (Painter.paint_stroke_canceled) {
 			delete Painter.paint_stroke_canceled;
+			delete Painter.current.stroke_undo;
+			delete Painter.current.dirty_rect;
 			return;
 		}
 		let texture = Painter.current.texture;
@@ -347,10 +510,25 @@ export const Painter = {
 			if (result == false) return;
 		}
 		if (Painter.brushChanges) {
+			let stroke_undo = Painter.current.stroke_undo
+				? Painter.finalizeStrokeUndo()
+				: null;
 			Painter.current.textures.forEach(texture => {
-				texture.updateChangesAfterEdit();
+				if (stroke_undo && texture === stroke_undo.texture) {
+					// The composite canvas was already refreshed for every
+					// touched region during the stroke. Do not synchronously
+					// re-encode the whole texture here; that would block the
+					// undo entry and allocate a new multi-megabyte data URL.
+					texture.markSourceDirty();
+					texture.requestMaterialUpdate();
+				} else {
+					texture.updateChangesAfterEdit();
+				}
 			})
-			Undo.finishEdit('Paint texture');
+			let entry = Undo.finishEdit('Paint texture');
+			if (stroke_undo) {
+				Painter.attachStrokeUndo(entry, stroke_undo);
+			}
 			Painter.brushChanges = false;
 		}
 		if (Toolbox.selected.id == 'gradient_tool' || Toolbox.selected.id == 'draw_shape_tool') {
@@ -369,6 +547,11 @@ export const Painter = {
 		delete Painter.current.face_matrices;
 		delete Painter.current.start_event;
 		delete Painter.current.render_target_snapshot;
+		delete Painter.current.stroke_undo;
+		delete Painter.current.dirty_rect;
+		// Per-stroke original colors are only meaningful for the opacity
+		// limiter. Keeping them across strokes leaked one map per texture.
+		delete Painter.current.original_color_maps;
 
 		Painter.currentPixel = [-1, -1];
 	},
@@ -1747,6 +1930,8 @@ export const Painter = {
 		w = Math.min(w, ctx.canvas.width - local_x);
 		h = Math.min(h, ctx.canvas.height - local_y);
 		if (!w || !h) return;
+		Painter.captureUndoTiles(ctx, local_x, local_y, w, h);
+		Painter.markDirty(x, y, w, h);
 		let arr = ctx.getImageData(local_x, local_y, w, h);
 		let changes = false;
 		for (let i = 0; i < arr.data.length; i += 4) {
@@ -1833,6 +2018,8 @@ export const Painter = {
 		if (y < offset[1]) y = offset[1];
 		w = Math.min(w, ctx.canvas.width - x + offset[0]);
 		h = Math.min(h, ctx.canvas.height - y + offset[1]);
+		Painter.captureUndoTiles(ctx, x - offset[0], y - offset[1], w, h);
+		Painter.markDirty(x, y, w, h);
 		let arr = ctx.getImageData(x - offset[0], y - offset[1], w, h);
 		let processed = [];
 		let texture_selection = UVEditor.texture && UVEditor.texture.selection;
