@@ -9,6 +9,7 @@ const NodeBuffer: typeof import("node:buffer") = require('buffer');
 const zlib: typeof import("node:zlib") = require('zlib');
 const child_process: typeof import("node:child_process") = require('child_process');
 const https: typeof import("node:https") = require('https');
+const url: typeof import("node:url") = require('url');
 const PathModule: typeof import("node:path") = require('path');
 const os: typeof import("node:os") = require('os');
 const currentwindow = electron.getCurrentWindow();
@@ -18,7 +19,7 @@ const clipboard = electron.clipboard;
 /** @internal */
 export {
 	electron, clipboard, shell, ipcRenderer, webUtils,
-	app, fs, NodeBuffer, zlib, child_process, https, PathModule, os, currentwindow, dialog,
+	app, fs, NodeBuffer, zlib, child_process, https, url, PathModule, os, currentwindow, dialog,
 	Buffer, nativeImage
 }
 

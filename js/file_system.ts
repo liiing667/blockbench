@@ -1,7 +1,7 @@
 import saveAs from 'file-saver'
 import StateMemory from './util/state_memory'
 import { pathToExtension } from './util/util';
-import { app, currentwindow, electron, fs, ipcRenderer, webUtils } from './native_apis';
+import { app, currentwindow, electron, fs, ipcRenderer, url, webUtils } from './native_apis';
 
 function isStreamerMode(): boolean {
 	// @ts-ignore
@@ -151,7 +151,17 @@ export namespace Filesystem {
 		let source = typeof file == 'string' ? file : (file.content ?? file.path);
 		if (typeof source != 'string' || source.startsWith('data:')) return source as string;
 		if (!isApp) return source;
-		return source.replace(/#/g, '%23').replace(/\?\d+$/, '') + '?' + (++image_version);
+		const cacheVersion = ++image_version;
+		try {
+			if (url?.pathToFileURL) {
+				const fileURL = url.pathToFileURL(source);
+				fileURL.searchParams.set('bb_cache_version', String(cacheVersion));
+				return fileURL.href;
+			}
+		} catch (error) {
+			console.warn('[Filesystem] Could not create file URL for image', source, error);
+		}
+		return source.replace(/#/g, '%23').replace(/\?\d+$/, '') + '?' + cacheVersion;
 	}
 	
 	// MARK: Read

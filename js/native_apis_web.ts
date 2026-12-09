@@ -15,6 +15,7 @@ export {
 	NULL as zlib,
 	NULL as child_process,
 	NULL as https,
+	NULL as url,
 	NULL as PathModule,
 	NULL as os,
 	NULL as currentwindow,

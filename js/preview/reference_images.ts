@@ -1,15 +1,28 @@
 import { Filesystem } from "../file_system";
 import { FormResultValue } from "../interface/form";
 import { CSS3DObject } from "../lib/CSS3DRenderer";
-import { clipboard } from "../native_apis";
+import { clipboard, fs } from "../native_apis";
 import { addEventListeners, getAverageRGB } from "../util/util";
 import { Preview } from "./preview";
+import {
+	isRasterReferenceSource,
+	isLocalReferenceSource,
+	ReferenceAssetStore,
+	persistGlobalReferenceAsset,
+	referenceDataURL,
+	referenceSourceToPath,
+	resolveReferenceImageURL
+} from "./reference_assets";
 
 export type ReferenceImageViewMode = 'flat_image' | 'blueprint' | 'plane';
 export type ReferenceImageLayer = 'background' | 'viewport' | 'float' | 'blueprint';
 export type ReferenceImageScope = 'project' | 'global' | 'built_in';
+export interface ReferenceImageSaveOptions {
+	embedImages?: boolean;
+}
 
 interface ReferenceImageOptions {
+	uuid?: string
 	name?: string
 	layer?: ReferenceImageLayer
 	scope?: string
@@ -61,6 +74,16 @@ export class ReferenceImage {
 	_edit_events_initialized?: boolean
 	/**@private */
 	_modify_nodes: any[];
+	/**@private */
+	_external_watch_path?: string;
+	/**@private */
+	_external_signature?: string;
+	/**@private */
+	_global_asset_path?: string;
+	/**@private */
+	_global_asset_signature?: string;
+	/**@private */
+	_global_asset_source_length?: number;
 	removed?: true;
 	defaults: {};
 	dark_background: boolean = false;
@@ -74,7 +97,7 @@ export class ReferenceImage {
 	declare public menu: Menu
 
 	constructor(data: ReferenceImageOptions = {}) {		
-		this.uuid = guid();
+		this.uuid = data.uuid || guid();
 		this.condition = data.condition;
 
 		for (let key in ReferenceImage.properties) {
@@ -185,19 +208,21 @@ export class ReferenceImage {
 		for (let key in ReferenceImage.properties) {
 			ReferenceImage.properties[key].merge(this, data)
 		}
+		if (data.uuid) this.uuid = data.uuid;
 		if (data.is_blueprint) {
 			this.enableBlueprintMode();
 		}
 	}
-	getSaveCopy(): ReferenceImageOptions {
+	getSaveCopy(options: ReferenceImageSaveOptions = {}): ReferenceImageOptions {
+		const embedImages = options.embedImages !== false;
 		let copy: ReferenceImageOptions = {};
 		for (let key in ReferenceImage.properties) {
 			if (this[key] != ReferenceImage.properties[key].default) ReferenceImage.properties[key].copy(this, copy);
 		}
-		if (isApp && copy.source && !copy.source.startsWith('data:') && copy.source.match(/\.(png|jpg|jpeg)$/i)) {
-			let frame = new CanvasFrame(this.img);
-			copy.source = frame.canvas.toDataURL('image/png');
-
+		copy.uuid = this.uuid;
+		if (embedImages && copy.source && isRasterReferenceSource(copy.source)) {
+			const embeddedSource = referenceDataURL(copy.source, this.img);
+			if (embeddedSource) copy.source = embeddedSource;
 		}
 		if (this.modes.length) copy.modes = this.modes.slice();
 		return copy;
@@ -334,7 +359,7 @@ export class ReferenceImage {
 		if (this.flip_y) transforms.push('scaleY(-1)');
 		image_content.style.transform = transforms.join(' ');
 
-		let source = this.source + (this.cache_version ? ('?'+this.cache_version) : '');
+		let source = resolveReferenceImageURL(this.source, this.cache_version);
 		if (this.is_video) {
 			if (this.video.ref_source != source) {
 				this.video.ref_source = source;
@@ -883,7 +908,7 @@ export class ReferenceImage {
 				icon = 'theaters';
 			} else {
 				icon = new Image();
-				icon.src = this.source;
+				icon.src = resolveReferenceImageURL(this.source, this.cache_version);
 			}
 			let result = await new Promise(resolve => Blockbench.showMessageBox({
 				title: 'data.reference_image',
@@ -901,6 +926,15 @@ export class ReferenceImage {
 			case 'built_in': ReferenceImage.built_in.remove(this); break;
 		}
 		this.save();
+		if (this.scope === 'global') {
+			const store = ReferenceAssetStore.get();
+			const assetPath = this._global_asset_path || (store?.isManagedPath(this.source) ? this.source : null);
+			if (assetPath && !ReferenceImage.global.some(other => other !== this && (
+				other._global_asset_path === assetPath || other.source === assetPath
+			))) {
+				store?.remove(assetPath);
+			}
+		}
 		this.detach();
 		this.removed = true;
 	}
@@ -1236,7 +1270,52 @@ Object.defineProperty(ReferenceImage, 'active', {
 
 
 StateMemory.init('global_reference_images', 'array');
+
+const ReferenceImageExternalWatch = {
+	timer: null as ReturnType<typeof setInterval> | null,
+	start(): void {
+		if (!isApp || !fs || this.timer !== null) return;
+		this.timer = setInterval(() => {
+			this.poll().catch(error => {
+				console.warn('[ReferenceImage] External change watch failed', error);
+			});
+		}, 100);
+	},
+	async poll(): Promise<void> {
+		if (!ReferenceImage.all?.length) return;
+		for (const reference of ReferenceImage.all) {
+			try {
+				if (reference.removed || reference.is_video || !reference.source) continue;
+				const filePath = referenceSourceToPath(reference.source);
+				if (!filePath || !isRasterReferenceSource(filePath)) continue;
+
+				let stat;
+				try {
+					stat = fs.statSync(filePath);
+				} catch {
+					continue;
+				}
+				const signature = `${stat.size}:${stat.mtimeMs}:${stat.ino}:${stat.birthtimeMs}`;
+
+				if (reference._external_watch_path !== filePath) {
+					reference._external_watch_path = filePath;
+					reference._external_signature = signature;
+					continue;
+				}
+				if (reference._external_signature && reference._external_signature !== signature) {
+					reference._external_signature = signature;
+					reference.cache_version = (reference.cache_version || 0) + 1;
+					reference.update();
+				}
+			} catch (error) {
+				console.warn('[ReferenceImage] External change watch failed', error);
+			}
+		}
+	}
+};
+
 export async function initReferenceImages() {
+	ReferenceImageExternalWatch.start();
 	StateMemory.global_reference_images.forEach(template => {
 		new ReferenceImage(template).addAsGlobalReference();
 	});
@@ -1352,8 +1431,11 @@ export const ReferenceImageMode = {
 			return;
 		}
 		files.forEach(file => {
+			const source = typeof file.content === 'string' && file.content
+				? file.content
+				: (file.path || '');
 			let ref = new ReferenceImage({
-				source: file.content as string,
+				source,
 				name: file.name,
 				layer: options.layer,
 				view_mode: options.view_mode
@@ -1367,7 +1449,21 @@ export const ReferenceImageMode = {
 		})
 	},
 	saveGlobalReferences(): void {
-		StateMemory.global_reference_images = ReferenceImage.global.map(ref => ref.getSaveCopy());
+		const templates = ReferenceImage.global.map(ref => {
+			const copy = ref.getSaveCopy({embedImages: false});
+			if (isRasterReferenceSource(ref.source)) {
+				const assetPath = persistGlobalReferenceAsset(ref);
+				if (assetPath) {
+					copy.source = assetPath;
+				} else if (isApp && isLocalReferenceSource(ref.source)) {
+					// Fallback for environments where the managed asset directory is unavailable.
+					const embeddedSource = referenceDataURL(ref.source, ref.img);
+					if (embeddedSource) copy.source = embeddedSource;
+				}
+			}
+			return copy;
+		});
+		StateMemory.global_reference_images = templates;
 		StateMemory.save('global_reference_images');
 	}
 }
