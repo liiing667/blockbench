@@ -44,16 +44,20 @@ BARS.defineActions(() => {
 				let {keys} = JSON.parse(files[0].content as string);
 
 				Keybinds.actions.forEach(keybind_item => {
-					if (keys[keybind_item.id] === null) {
+					let value = keys[keybind_item.id];
+					if (value === null) {
 						keybind_item.keybind.clear();
-					} else {
-						keybind_item.keybind.set(keys[keybind_item.id]).save(false);
+					} else if (value !== undefined) {
+						keybind_item.keybind.set(value).save(false);
 					}
 					if (keybind_item.sub_keybinds) {
 						for (let key in keybind_item.sub_keybinds) {
-							let value = keys[keybind_item.id + '.' + key];
-							if (!value) continue;
-							keybind_item.sub_keybinds[key].keybind.set(value).save(false);
+							let sub_value = keys[keybind_item.id + '.' + key];
+							if (sub_value === null) {
+								keybind_item.sub_keybinds[key].keybind.clear();
+							} else if (sub_value !== undefined) {
+								keybind_item.sub_keybinds[key].keybind.set(sub_value).save(false);
+							}
 						}
 					}
 				})

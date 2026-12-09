@@ -367,8 +367,8 @@ export class SettingsProfile {
 			case SettingsProfileConditionType.file_path:
 				let regex = new RegExp(this.condition.value, 'i');
 				if (Project && (
-					regex.test(Project.save_path.replace(osfs, '/')) ||
-					regex.test(Project.export_path.replace(osfs, '/'))
+					regex.test(Project.save_path.replaceAll(osfs, '/')) ||
+					regex.test(Project.export_path.replaceAll(osfs, '/'))
 				)) {
 					return true;
 				}

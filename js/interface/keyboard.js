@@ -552,27 +552,27 @@ export function updateKeybindConflicts() {
 	Keybinds.actions.forEach((action, i) => {
 		action.keybind.conflict = false;
 	})
-	Keybinds.actions.forEach((action, i) => {
+	let groups = {};
+	Keybinds.actions.forEach((action) => {
 		var keybind = action.keybind;
-		if (keybind.hasKey()) {
-			while (i < Keybinds.actions.length-1) {
-				i++;
-				var keybind2 = Keybinds.actions[i].keybind;
-				if (keybind2.hasKey()
-				 && keybind.key   === keybind2.key
-				 && keybind.ctrl  === keybind2.ctrl
-				 && keybind.shift === keybind2.shift
-				 && keybind.alt   === keybind2.alt
-				 && keybind.meta  === keybind2.meta
-				 && overlap_exempt.includes(keybind.key) == false // avoid conflict between click to select, click to drag camera etc.
-				 && !Keybinds.no_overlap(action, Keybinds.actions[i])
-				) {
-					keybind.setConflict();
-					keybind2.setConflict();
+		if (!keybind.hasKey()) return;
+		if (overlap_exempt.includes(keybind.key)) return; // avoid conflict between click to select, click to drag camera etc.
+		let hash = [keybind.key, keybind.ctrl, keybind.shift, keybind.alt, keybind.meta].join('|');
+		if (!groups[hash]) groups[hash] = [];
+		groups[hash].push(action);
+	})
+	for (let hash in groups) {
+		let group = groups[hash];
+		if (group.length < 2) continue;
+		for (let i = 0; i < group.length-1; i++) {
+			for (let j = i+1; j < group.length; j++) {
+				if (!Keybinds.no_overlap(group[i], group[j])) {
+					group[i].keybind.setConflict();
+					group[j].keybind.setConflict();
 				}
 			}
 		}
-	})
+	}
 	if (Keybinds.dialog && Keybinds.dialog.sidebar.node) {
 		let node = Keybinds.dialog.sidebar.node;
 		for (var key in Keybinds.structure) {

@@ -54,7 +54,7 @@ export const ActionControl = {
 			action.open({target: ActionControl.vue.$el.childNodes[2]});
 
 		} else if (action.type == 'recent_project') {
-			Blockbench.read([action.description], {}, files => {
+			Blockbench.read([action.path || action.description], {}, files => {
 				loadModelFile(files[0]);
 			})
 
@@ -268,6 +268,7 @@ BARS.defineActions(function() {
 								list.push({
 									name: project.name,
 									icon: project.icon,
+									path: project.path,
 									description: settings.streamer_mode.value ? '' : project.path,
 									keybind_label: StartScreen.vue.getDate(project),
 									type: 'recent_project'
